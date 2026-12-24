@@ -276,6 +276,32 @@ func TestForksAreRefused(t *testing.T) {
 	wantErr(t, err, ErrConflict)
 }
 
+func TestWrongSequenceHidesNothing(t *testing.T) {
+	ctx := t.Context()
+	key, _ := newKey(t)
+	store := &MemoryStore{}
+	d := must(NewDraft(store, "Index", nil))(t)
+	first := must(d.Publish(ctx, key))(t)
+	_ = d.Rename("New")
+	second := must(d.Publish(ctx, key))(t)
+	good, bad := startServer(t, Share{Store: store}), startServer(t, Share{Store: store})
+	lie := bad.shares[0]
+	lie.mu.Lock()
+	lie.checked = time.Now().Add(time.Hour) // keep the wrong head
+	for topic := range lie.topics {
+		lie.topics[topic] = announcedHead{announced{9, maskHead(first.ID(), 9, second.ID())}, second.ID()}
+	}
+	lie.mu.Unlock()
+	for _, peers := range [][]*Server{{good, bad}, {bad, good}} {
+		c := newClient(t, ClientOptions{Peers: []string{peers[0].Addr().String(), peers[1].Addr().String()}})
+		for range 10 {
+			if ix := must(c.Open(ctx, first.ID().String(), nil))(t); ix.ID() != second.ID() {
+				t.Fatal("the newest version is hidden")
+			}
+		}
+	}
+}
+
 // Valid signatures by the wrong keys must not extend an index.
 func TestForgedChains(t *testing.T) {
 	ctx := t.Context()

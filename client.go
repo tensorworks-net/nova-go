@@ -323,7 +323,12 @@ func (c *Client) newest(ctx context.Context, f *fetcher, v *Version) (*Version, 
 	alias := f.key.alias(v.IndexID())
 	topic := headTopic(alias)
 	var mu sync.Mutex
-	heads := map[Hash]uint64{}
+	// A dishonest peer can announce a real version with a wrong sequence number, so both are the key.
+	type head struct {
+		sequence uint64
+		version  Hash
+	}
+	heads := map[head]bool{}
 	var g errgroup.Group
 	g.SetLimit(8)
 	for _, p := range c.peers {
@@ -334,7 +339,7 @@ func (c *Client) newest(ctx context.Context, f *fetcher, v *Version) (*Version, 
 			}
 			if a, err := decodeHead(reply); err == nil && a.sequence >= v.Sequence {
 				mu.Lock()
-				heads[maskHead(alias, a.sequence, a.masked)] = a.sequence
+				heads[head{a.sequence, maskHead(alias, a.sequence, a.masked)}] = true
 				mu.Unlock()
 			}
 			return nil
@@ -344,26 +349,26 @@ func (c *Client) newest(ctx context.Context, f *fetcher, v *Version) (*Version, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	list := make([]Hash, 0, len(heads))
+	list := make([]head, 0, len(heads))
 	for h := range heads {
 		list = append(list, h)
 	}
-	slices.SortFunc(list, func(a, b Hash) int {
-		return cmp.Or(cmp.Compare(heads[b], heads[a]), slices.Compare(a[:], b[:]))
+	slices.SortFunc(list, func(a, b head) int {
+		return cmp.Or(cmp.Compare(b.sequence, a.sequence), slices.Compare(a.version[:], b.version[:]))
 	})
 	var newest *Version
 	known := map[Hash]bool{v.hash: true} // the newest version and all before it
 	for _, h := range list {
-		if known[h] {
+		if known[h.version] {
 			continue
 		}
 		// Announcements are only hints, so one that does not hold up is skipped.
-		data, err := f.object(ctx, h)
+		data, err := f.object(ctx, h.version)
 		if err != nil {
 			continue
 		}
 		next, err := ParseVersion(data)
-		if err != nil || next.Sequence != heads[h] || next.IndexID() != v.IndexID() {
+		if err != nil || next.Sequence != h.sequence || next.IndexID() != v.IndexID() {
 			continue
 		}
 		chain := map[Hash]bool{}
