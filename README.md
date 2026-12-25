@@ -68,6 +68,7 @@ go run ./examples/read -seed 127.0.0.1:47480 INDEX_ID
 | Keys | One key, or [several with separate roles](docs/publishing-keys.md) |
 | Private indexes | Peering keys, encryption and invites |
 | Find peers | By address, through a seed, or on the local network |
+| Transfer | Small records and files many at a time, and [compressed](docs/networking.md#compression) where that is faster |
 
 These parts of Nova are **not** included: finding peers through the public libp2p network, NAT traversal, bridges to
 BitTorrent and others, preservation groups, search on remote peers, and SPARQL. To read a public index over the internet you

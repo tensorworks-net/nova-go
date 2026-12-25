@@ -602,6 +602,8 @@ func FuzzParse(f *testing.F) {
 	for _, data := range s.objects {
 		f.Add(data)
 	}
+	f.Add(pack(text(900)))
+	f.Add(pack(text(5000)))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if v, err := ParseVersion(data); err == nil {
 			if again, _ := v.encode(); !bytes.Equal(again, data) {
@@ -617,5 +619,9 @@ func FuzzParse(f *testing.F) {
 			}
 		}
 		parseMessage(data)
+		if out, _ := unpack(codecZstd, data, 1000); len(out) > 1000 {
+			t.Fatal("more than the limit")
+		}
+		_, _ = openBatch(data, make([]Hash, 3))
 	})
 }

@@ -244,19 +244,59 @@ func locate(ctx context.Context, src source, l link, key string, content bool) (
 	}
 }
 
-// walk visits all items below a link in key order.
-func walk(ctx context.Context, src source, l link, prefix string, content bool, visit func(item) error) error {
-	n, err := readNode(ctx, src, l, prefix, content)
-	if err != nil {
-		return err
-	}
-	for _, c := range n.children {
-		if err := walk(ctx, src, c.link, prefix+digits[c.digit:c.digit+1], content, visit); err != nil {
-			return err
+// place is a link in a tree and the path to it.
+type place struct {
+	link
+	prefix string
+}
+
+// neighbors is the number of items whose tree nodes are read together.
+const neighbors = 4096
+
+// walk visits all items below some links in key order. It reads small neighbors level by level instead of one by one,
+// because every request costs a round trip.
+func walk(ctx context.Context, src source, links []place, content bool, visit func([]item) error) error {
+	for len(links) > 0 {
+		n, count := 1, links[0].count
+		for n < len(links) && count+links[n].count <= neighbors {
+			count += links[n].count
+			n++
 		}
-	}
-	for _, it := range n.items {
-		if err := visit(it); err != nil {
+		level := links[:n]
+		links = links[n:]
+		var items []item
+		for len(level) > 0 {
+			list := make([]wanted, len(level))
+			for i, p := range level {
+				list[i] = wanted{p.root, typicalSize}
+			}
+			var below []place
+			i := 0
+			for data, err := range objects(ctx, src, list) {
+				if err != nil {
+					return err
+				}
+				prefix := level[i].prefix
+				node, err := decodeNode(data, level[i].count, prefix, content)
+				if err != nil {
+					return err
+				}
+				items = append(items, node.items...)
+				for _, c := range node.children {
+					below = append(below, place{c.link, prefix + digits[c.digit:c.digit+1]})
+				}
+				i++
+			}
+			if count > neighbors {
+				if err := walk(ctx, src, below, content, visit); err != nil {
+					return err
+				}
+				below = nil
+			}
+			level = below
+		}
+		slices.SortFunc(items, func(a, b item) int { return bytes.Compare(a.key[:], b.key[:]) })
+		if err := visit(items); err != nil {
 			return err
 		}
 	}

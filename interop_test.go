@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -208,4 +210,162 @@ func TestNovaReads(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Compression works in both directions, and either side can turn it off.
+func TestNovaCompression(t *testing.T) {
+	newCLI(t) // or skip
+	for _, cliOff := range []bool{false, true} {
+		for _, goOff := range []bool{false, true} {
+			dir, big := t.TempDir(), text(2<<20+5000)
+			files := map[string][]byte{"big.txt": big}
+			for i := range 100 {
+				files[fmt.Sprintf("folder/%d/%d.txt", i%3, i)] = sample(i)
+			}
+			for name, b := range files {
+				p := filepath.Join(dir, name)
+				_ = os.MkdirAll(filepath.Dir(p), 0o755)
+				if err := os.WriteFile(p, b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(t *testing.T, received int64, found map[string][]byte) {
+				t.Helper()
+				for name, b := range files {
+					if !bytes.Equal(found[filepath.Base(name)], b) {
+						t.Fatalf("%s differs", name)
+					}
+				}
+				t.Logf("%d bytes for a file of %d", received, len(big))
+				if off := cliOff || goOff; off && received < int64(len(big)) || !off && received > int64(len(big))/2 {
+					t.Error("the amount does not fit the settings")
+				}
+			}
+			tree := func(dir string) map[string][]byte {
+				found := map[string][]byte{}
+				_ = filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+					if err == nil && !e.IsDir() {
+						found[filepath.Base(p)], _ = os.ReadFile(p)
+					}
+					return nil
+				})
+				return found
+			}
+			names := map[bool]string{false: "on", true: "off"}
+			setting, mode := names[cliOff], fmt.Sprintf("cli=%s,go=%s", names[cliOff], names[goOff])
+
+			t.Run("Nova sends,"+mode, func(t *testing.T) {
+				t.Parallel()
+				port := freeUDP(t)
+				c := newCLI(t, "--seed-port", port, "--wait", "0")
+				c.run(nil, "compression", setting)
+				var ix, version cliIndex
+				c.run(nil, "keygen", "owner", "--unprotected")
+				c.run(&ix, "create", "From Nova")
+				c.run(nil, "add", ix.ID, filepath.Join(dir, "big.txt"), filepath.Join(dir, "folder"))
+				c.run(&version, "publish", ix.ID, "owner")
+				c.serve(port)
+				var m meter
+				client := newClient(t, ClientOptions{Seeds: []string{"127.0.0.1:" + port}, DiscoveryTime: 20 * time.Second, Dial: m.dial, NoCompression: goOff})
+				got := must(client.Open(t.Context(), version.IndexID, nil))(t)
+				out := t.TempDir()
+				for e, err := range got.Entries(t.Context()) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					must(got.Download(t.Context(), e, out))(t)
+				}
+				check(t, m.read.Load(), tree(out))
+				if n := m.written.Load(); n > 40 {
+					t.Errorf("%d messages for 102 files", n)
+				}
+			})
+			t.Run("Nova receives,"+mode, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				store := &MemoryStore{}
+				d := must(NewDraft(store, "From Go", nil))(t)
+				file := must(d.AddFile(ctx, filepath.Join(dir, "big.txt"), nil))(t)
+				folder := must(d.AddFolder(ctx, "folder", os.DirFS(filepath.Join(dir, "folder")), nil))(t)
+				key, pub := newKey(t)
+				id := must(d.Publish(ctx, key))(t).ID().String()
+				s := must(Serve(ctx, []Share{{Store: store}}, &ServerOptions{Addr: "127.0.0.1:0", UDPAddr: "127.0.0.1:0", NoCompression: goOff}))(t)
+				defer s.Close()
+				seed, sent := relay(t, s)
+				c := newCLI(t, "--bootstrap", seed, "--wait", "2")
+				c.run(nil, "compression", setting)
+				c.run(nil, "follow", id, "--trust", pub.String())
+				out := t.TempDir()
+				for _, e := range []Entry{file, folder} {
+					c.run(nil, "download", id, fmt.Sprint(e.ID), "-o", out)
+				}
+				check(t, sent.Load(), tree(out))
+			})
+		}
+	}
+}
+
+// relay stands between a server and its readers, and counts what the server sends. It returns the address of a seed that
+// names the relay instead of the server.
+func relay(t *testing.T, s *Server) (string, *atomic.Int64) {
+	t.Helper()
+	sent := new(atomic.Int64)
+	tcp := must(net.Listen("tcp", "127.0.0.1:0"))(t)
+	outside := must(net.ListenPacket("udp4", "127.0.0.1:0"))(t)
+	inside := must(net.ListenPacket("udp4", "127.0.0.1:0"))(t)
+	t.Cleanup(func() { _, _, _ = tcp.Close(), outside.Close(), inside.Close() })
+	go func() {
+		for {
+			in, err := tcp.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", s.Addr().String())
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			pass := func(to, from net.Conn, count *atomic.Int64) {
+				_, _ = io.Copy(to, io.TeeReader(from, counter{count}))
+				_, _ = to.Close(), from.Close()
+			}
+			go pass(out, in, new(atomic.Int64))
+			go pass(in, out, sent)
+		}
+	}()
+	var reader atomic.Value // the one that spoke last
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := outside.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			reader.Store(from)
+			_, _ = inside.WriteTo(buf[:n], s.UDPAddr())
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, _, err := inside.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			data := buf[:n]
+			if m, ok := parseMessage(data); ok && m.kind == "PEERS" {
+				m.args[0] = fmt.Sprint(tcp.Addr().(*net.TCPAddr).Port)
+				data = datagram(m.kind, m.session, strings.Join(m.args, " "))
+			}
+			_, _ = outside.WriteTo(data, reader.Load().(net.Addr))
+		}
+	}()
+	return outside.LocalAddr().String(), sent
+}
+
+type counter struct{ n *atomic.Int64 }
+
+func (c counter) Write(p []byte) (int, error) {
+	c.n.Add(int64(len(p)))
+	return len(p), nil
 }

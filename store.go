@@ -270,6 +270,9 @@ func putBytes(ctx context.Context, s Store, data []byte) (Hash, error) {
 type source interface {
 	// object returns a whole object of at most 1 MiB.
 	object(ctx context.Context, h Hash) ([]byte, error)
+	// ahead reads the first objects of a list together, as many as it finds useful. It returns those that it got and
+	// the number that it tried.
+	ahead(ctx context.Context, list []wanted) (map[Hash][]byte, int)
 	// part returns the bytes from start, a multiple of 1 MiB, to the end of that MiB or of the file.
 	part(ctx context.Context, h Hash, size, start uint64) ([]byte, error)
 }
@@ -293,6 +296,11 @@ func (s storeSource) object(ctx context.Context, h Hash) ([]byte, error) {
 		return nil, fmt.Errorf("%w: stored object %s is damaged", ErrInvalid, h)
 	}
 	return data, nil
+}
+
+// ahead leaves everything to object, because there are no round trips to save.
+func (s storeSource) ahead(_ context.Context, list []wanted) (map[Hash][]byte, int) {
+	return nil, len(list)
 }
 
 // part trusts the store, which hashed the file when it was added.
@@ -324,4 +332,14 @@ func (c copier) object(ctx context.Context, h Hash) ([]byte, error) {
 		_, err = putBytes(ctx, c.to, data)
 	}
 	return data, err
+}
+
+func (c copier) ahead(ctx context.Context, list []wanted) (map[Hash][]byte, int) {
+	got, n := c.source.ahead(ctx, list)
+	for h, data := range got {
+		if _, err := putBytes(ctx, c.to, data); err != nil {
+			delete(got, h) // object tries again and reports the problem
+		}
+	}
+	return got, n
 }

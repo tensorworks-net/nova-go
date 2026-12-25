@@ -1,6 +1,7 @@
 package nova
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -92,18 +93,34 @@ func (ix *Index) Readable() bool { return ix.Encryption == nil || ix.keys.Encryp
 // Invite returns what others need to open the index, with all keys that you have.
 func (ix *Index) Invite() Invite { return Invite{ID: ix.IndexID(), Keys: ix.keys} }
 
-func (ix *Index) readEntry(ctx context.Context, it item) (*Entry, error) {
-	if !ix.Readable() {
-		return nil, fmt.Errorf("%w: this index is encrypted", ErrNoKey)
+// readEntries passes on the entries of these items in the same order.
+func (ix *Index) readEntries(ctx context.Context, items []item, visit func(*Entry) error) error {
+	if !ix.Readable() && len(items) > 0 {
+		return fmt.Errorf("%w: this index is encrypted", ErrNoKey)
 	}
-	data, err := ix.src.object(ctx, it.manifest)
-	if err != nil {
-		return nil, err
+	i := 0
+	for data, err := range objects(ctx, ix.src, records(items)) {
+		if err != nil {
+			return err
+		}
+		e, err := ix.openEntry(data, items[i])
+		if err != nil {
+			return err
+		}
+		if err := visit(e); err != nil {
+			return err
+		}
+		i++
 	}
+	return nil
+}
+
+func (ix *Index) openEntry(data []byte, it item) (*Entry, error) {
 	if len(data) > 65536 {
 		return nil, fmt.Errorf("%w: file record is too large", ErrInvalid)
 	}
-	if data, err = ix.sealer.open(data); err != nil {
+	data, err := ix.sealer.open(data)
+	if err != nil {
 		return nil, err
 	}
 	e, err := decodeEntry(data, ix.Encryption != nil, ix.Peering != nil, &ix.Config)
@@ -120,15 +137,13 @@ var errStop = errors.New("stop")
 // random but is the same every time. After an error the sequence ends.
 func (ix *Index) Entries(ctx context.Context) iter.Seq2[*Entry, error] {
 	return func(yield func(*Entry, error) bool) {
-		err := walk(ctx, ix.src, ix.directory.metadata, "", false, func(it item) error {
-			e, err := ix.readEntry(ctx, it)
-			if err != nil {
-				return err
-			}
-			if !yield(e, nil) {
-				return errStop
-			}
-			return nil
+		err := walk(ctx, ix.src, []place{{link: ix.directory.metadata}}, false, func(items []item) error {
+			return ix.readEntries(ctx, items, func(e *Entry) error {
+				if !yield(e, nil) {
+					return errStop
+				}
+				return nil
+			})
 		})
 		if err != nil && err != errStop {
 			yield(nil, err)
@@ -148,7 +163,12 @@ func (ix *Index) Entry(ctx context.Context, id uint64) (*Entry, error) {
 	if i < 0 {
 		return nil, fmt.Errorf("%w: entry %d is not in version %s", ErrNotFound, id, ix.hash)
 	}
-	return ix.readEntry(ctx, items[i])
+	var out *Entry
+	err = ix.readEntries(ctx, items[i:i+1], func(e *Entry) error {
+		out = e
+		return nil
+	})
+	return out, err
 }
 
 // Search returns the entries that contain every word of the query, in the name,
@@ -302,7 +322,11 @@ const downloadLanes = 4
 
 // DownloadFile saves one file. It fetches several parts at a time, and replaces
 // path only after the whole file has been checked.
-func (ix *Index) DownloadFile(ctx context.Context, f File, path string) (err error) {
+func (ix *Index) DownloadFile(ctx context.Context, f File, path string) error {
+	return ix.save(ctx, f, path, func(ctx context.Context, start uint64) ([]byte, error) { return ix.filePart(ctx, f, start) })
+}
+
+func (ix *Index) save(ctx context.Context, f File, path string, part func(context.Context, uint64) ([]byte, error)) (err error) {
 	r, err := ix.Open(ctx, f)
 	if err != nil {
 		return err
@@ -321,7 +345,7 @@ func (ix *Index) DownloadFile(ctx context.Context, f File, path string) (err err
 	g.SetLimit(downloadLanes)
 	for start := uint64(0); start < f.Size && gctx.Err() == nil; start += rangeSize {
 		g.Go(func() error {
-			data, err := ix.filePart(gctx, f, start)
+			data, err := part(gctx, start)
 			if err == nil {
 				_, err = tmp.WriteAt(data, int64(start))
 			}
@@ -392,6 +416,15 @@ func (ix *Index) Download(ctx context.Context, e *Entry, dir string) (string, er
 		return "", err
 	}
 	defer root.Close()
+	small := func(f File) bool { return f.root != nil && f.Size > 0 && f.Size <= smallFile }
+	var list []wanted
+	for _, f := range files {
+		if small(f) {
+			list = append(list, wanted{*f.root, f.Size})
+		}
+	}
+	next, stop := iter.Pull2(objects(ctx, ix.src, list))
+	defer stop()
 	for _, f := range files {
 		p := filepath.FromSlash(safePath(f.Path))
 		if d := filepath.Dir(p); d != "." {
@@ -399,7 +432,21 @@ func (ix *Index) Download(ctx context.Context, e *Entry, dir string) (string, er
 				return "", err
 			}
 		}
-		if err := ix.DownloadFile(ctx, f, filepath.Join(target, p)); err != nil {
+		part := func(ctx context.Context, start uint64) ([]byte, error) { return ix.filePart(ctx, f, start) }
+		if small(f) {
+			data, err, _ := next()
+			if err != nil {
+				return "", err
+			}
+			part = func(context.Context, uint64) ([]byte, error) {
+				if f.plain != nil {
+					data = bytes.Clone(data) // equal files share it
+					ix.sealer.xor(*f.plain, 0, data)
+				}
+				return data, nil
+			}
+		}
+		if err := ix.save(ctx, f, filepath.Join(target, p), part); err != nil {
 			return "", err
 		}
 	}

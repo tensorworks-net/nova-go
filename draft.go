@@ -79,7 +79,7 @@ func (ix *Index) Edit(ctx context.Context, store Store) (*Draft, error) {
 	}
 	d := &Draft{store: store, base: base, name: ix.Name, config: ix.Config, keys: ix.keys, sealer: ix.sealer, entries: map[uint64]*Entry{}}
 	// Peers and readers expect the trees and file lists of a version from whoever serves it.
-	if err = walk(ctx, src, base.directory.content, "", true, func(item) error { return nil }); err != nil {
+	if err = walk(ctx, src, []place{{link: base.directory.content}}, true, func([]item) error { return nil }); err != nil {
 		return nil, err
 	}
 	for e, err := range base.Entries(ctx) {
@@ -146,8 +146,10 @@ func (d *Draft) findNextID(ctx context.Context) (uint64, error) {
 		if err != nil {
 			return 0, err
 		}
-		err = walk(ctx, d.base.src, old.metadata, "", false, func(it item) error {
-			next = max(next, it.id+1)
+		err = walk(ctx, d.base.src, []place{{link: old.metadata}}, false, func(items []item) error {
+			for _, it := range items {
+				next = max(next, it.id+1)
+			}
 			return nil
 		})
 		if err != nil {

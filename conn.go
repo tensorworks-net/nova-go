@@ -21,10 +21,11 @@ const (
 	requestCall    = math.MaxUint64
 	requestPrivate = math.MaxUint64 - 2
 	requestTicket  = math.MaxUint64 - 3
+	requestBatch   = math.MaxUint64 - 4
 )
 
 const (
-	hello       = "NOVAID02"
+	hello       = "NOVAID03"
 	maxFrame    = 65535
 	proofSize   = 104
 	maxEncoded  = rangeSize + 65536
@@ -40,6 +41,7 @@ type channel struct {
 	send, receive *noise.CipherState
 	id            Hash // the same on both sides, and different in each session
 	inbox         []byte
+	taker         *taker // nil if this client wants no compression
 }
 
 func (c *channel) read(p []byte) error {
@@ -66,17 +68,19 @@ func (c *channel) read(p []byte) error {
 	return nil
 }
 
+// write starts a new frame for each part, so that a reader can time a reply from its prefix on.
 func (c *channel) write(parts ...[]byte) error {
-	data := concat(parts...)
 	var out []byte
-	for len(data) > 0 {
-		n := min(len(data), maxFrame-noise.Tag)
-		out = binary.BigEndian.AppendUint16(out, uint16(n+noise.Tag))
-		var err error
-		if out, err = c.send.Seal(out, nil, data[:n]); err != nil {
-			return err
+	for _, data := range parts {
+		for len(data) > 0 {
+			n := min(len(data), maxFrame-noise.Tag)
+			out = binary.BigEndian.AppendUint16(out, uint16(n+noise.Tag))
+			var err error
+			if out, err = c.send.Seal(out, nil, data[:n]); err != nil {
+				return err
+			}
+			data = data[n:]
 		}
-		data = data[n:]
 	}
 	_, err := c.conn.Write(out)
 	return err
@@ -215,6 +219,7 @@ type dialer struct {
 	dial     func(ctx context.Context, network, addr string) (net.Conn, error)
 	identity ed25519.PrivateKey
 	timeout  time.Duration
+	compress bool
 }
 
 // connect opens a connection for the data of one key, or for public data.
@@ -234,6 +239,9 @@ func (d dialer) connect(ctx context.Context, p peer, key *SecretKey) (*channel, 
 			err = e
 		}
 		return nil, Hash{}, err
+	}
+	if d.compress {
+		c.taker = &taker{unpack: unpackTime}
 	}
 	return c, id, nil
 }
@@ -271,36 +279,67 @@ func (d dialer) greet(conn net.Conn, p peer, key *SecretKey) (*channel, Hash, er
 	return c, id, nil
 }
 
-// request sends one request and returns the reply. An empty reply means that the peer has nothing.
-func (c *channel) request(ctx context.Context, limit int, timeout time.Duration, parts ...[]byte) ([]byte, error) {
+// request sends some requests at once and returns their replies. An empty reply means that the peer has nothing.
+func (c *channel) request(ctx context.Context, limit int, timeout time.Duration, requests ...[]byte) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
 	defer stop()
 	c.within(limit, timeout)
-	fail := func(err error) ([]byte, error) {
+	fail := func(err error) ([][]byte, error) {
 		if e := ctx.Err(); e != nil {
 			err = e
 		}
 		return nil, err
 	}
-	if err := c.write(parts...); err != nil {
+	if c.taker != nil {
+		for _, r := range requests {
+			r[40], r[41] = codecsAccepted, c.taker.pace()
+		}
+	}
+	if err := c.write(requests...); err != nil {
 		return fail(err)
 	}
-	var size [4]byte
-	if err := c.read(size[:]); err != nil {
-		return fail(err)
+	codecs, replies := make([]byte, len(requests)), make([][]byte, len(requests))
+	total, begun := 0, time.Time{}
+	for i := range requests {
+		c.within(limit, timeout)
+		var prefix [4]byte
+		if err := c.read(prefix[:]); err != nil {
+			return fail(err)
+		}
+		if i == 0 {
+			begun, total = time.Now(), -len(c.inbox) // a part can be here already
+		}
+		n := int(binary.BigEndian.Uint32(prefix[:]) & 0xffffff)
+		if n > limit {
+			return nil, fmt.Errorf("%w: reply is too long", ErrInvalid)
+		}
+		codecs[i], replies[i] = prefix[0], make([]byte, n)
+		if err := c.read(replies[i]); err != nil {
+			return fail(err)
+		}
+		total += n
 	}
-	n := binary.BigEndian.Uint32(size[:])
-	if uint64(n) > uint64(limit) {
-		return nil, fmt.Errorf("%w: reply is too long", ErrInvalid)
+	if c.taker != nil {
+		c.taker.received(total, time.Since(begun))
 	}
-	reply := make([]byte, n)
-	if err := c.read(reply); err != nil {
-		return fail(err)
+	for i, codec := range codecs {
+		if codec == codecNone {
+			continue
+		}
+		if c.taker == nil {
+			return nil, fmt.Errorf("%w: reply is compressed without being asked", ErrInvalid)
+		}
+		begun := time.Now()
+		var err error
+		if replies[i], err = unpack(codec, replies[i], limit); err != nil {
+			return nil, err
+		}
+		c.taker.unpacked(len(replies[i]), time.Since(begun))
 	}
-	return reply, nil
+	return replies, nil
 }
 
 func headTopic(alias Hash) Hash      { return derive("nova gossip topic v1", alias[:]) }

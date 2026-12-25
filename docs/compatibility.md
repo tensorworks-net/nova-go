@@ -4,10 +4,8 @@ This package implements the wire format in Nova's
 [protocol specification](https://github.com/tensorworks-net/nova/blob/main/PROTOCOL.md). Its tests read indexes that Nova made,
 and run against the Nova command-line client in both directions.
 
-| Index | Older versions of Nova | Nova with shared publishing |
-| --- | --- | --- |
-| One key (the default) | Yes | Yes |
-| With a publishing policy | No, they reject it | Yes |
+Both sides need the same handshake, which is `NOVAID03`. Peers with the earlier `NOVAID02`, in Nova or in this package, cannot
+connect. Indexes and stores from before are still valid, with one key or with a publishing policy.
 
 Requests for search, aggregation and routing on remote peers are optional in the protocol. This server answers them as "not
 available", and Nova then does the work itself.
@@ -21,7 +19,7 @@ versions of Go from 1.26 on.
 
 ```sh
 go test -race ./...
-NOVA_CLI=/path/to/nova-cli go test -run Nova .   # with the real client
+NOVA_CLI=/path/to/nova-cli go test -run Nova .   # with the real client, also with compression off on either side
 go test -fuzz FuzzParse -fuzztime 1m .
 ```
 

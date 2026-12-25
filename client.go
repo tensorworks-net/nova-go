@@ -34,6 +34,8 @@ type ClientOptions struct {
 	Identity ed25519.PrivateKey
 	// Dial replaces the default dialer, for example to use a proxy.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// NoCompression asks peers to send everything as it is. By default they compress what then arrives sooner.
+	NoCompression bool
 }
 
 // Client reads indexes from peers. It is safe for concurrent use.
@@ -56,7 +58,7 @@ const maxIdle = 4
 // NewClient finds the peers. It fails if there are none.
 func NewClient(ctx context.Context, o ClientOptions) (*Client, error) {
 	c := &Client{
-		dialer: dialer{dial: o.Dial, identity: o.Identity, timeout: cmp.Or(o.Timeout, 5*time.Second)},
+		dialer: dialer{dial: o.Dial, identity: o.Identity, timeout: cmp.Or(o.Timeout, 5*time.Second), compress: !o.NoCompression},
 		idle:   map[connKey][]*channel{},
 	}
 	if c.dialer.dial == nil {
@@ -105,8 +107,17 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// call sends one request to a peer, over a connection that is kept for the next one.
-func (c *Client) call(ctx context.Context, p peer, key *SecretKey, limit int, parts ...[]byte) ([]byte, error) {
+// ask sends one request to a peer.
+func (c *Client) ask(ctx context.Context, p peer, key *SecretKey, limit int, request []byte) ([]byte, error) {
+	replies, err := c.call(ctx, p, key, limit, request)
+	if err != nil {
+		return nil, err
+	}
+	return replies[0], nil
+}
+
+// call sends some requests at once to a peer, over a connection that is kept for the next ones.
+func (c *Client) call(ctx context.Context, p peer, key *SecretKey, limit int, requests ...[]byte) ([][]byte, error) {
 	k := connKey{addr: p.addr}
 	if key != nil {
 		k.realm = *key.mark("peering")
@@ -123,9 +134,9 @@ func (c *Client) call(ctx context.Context, p peer, key *SecretKey, limit int, pa
 	c.mu.Unlock()
 	if ch != nil {
 		// The peer may have closed an idle connection. Requests only read, so they can be repeated.
-		if reply, err := ch.request(ctx, limit, c.dialer.timeout, parts...); err == nil {
+		if replies, err := ch.request(ctx, limit, c.dialer.timeout, requests...); err == nil {
 			c.keep(k, ch)
-			return reply, nil
+			return replies, nil
 		}
 		_ = ch.conn.Close()
 	}
@@ -133,13 +144,13 @@ func (c *Client) call(ctx context.Context, p peer, key *SecretKey, limit int, pa
 	if err != nil {
 		return nil, err
 	}
-	reply, err := ch.request(ctx, limit, c.dialer.timeout, parts...)
+	replies, err := ch.request(ctx, limit, c.dialer.timeout, requests...)
 	if err != nil {
 		_ = ch.conn.Close()
 		return nil, err
 	}
 	c.keep(k, ch)
-	return reply, nil
+	return replies, nil
 }
 
 func (c *Client) keep(k connKey, ch *channel) {
@@ -158,6 +169,7 @@ type fetcher struct {
 	key    *SecretKey
 	mu     sync.Mutex
 	order  []peer // those that delivered last come first
+	amount uint64 // how many bytes of small objects to ask for at once
 }
 
 func (f *fetcher) peers() []peer {
@@ -208,7 +220,7 @@ func (f *fetcher) object(ctx context.Context, h Hash) ([]byte, error) {
 		return []byte{}, nil
 	}
 	return f.each(ctx, h, f.peers(), func(p peer) ([]byte, error) {
-		reply, err := f.client.call(ctx, p, f.key, 8+maxEncoded, header(h, 0, 0))
+		reply, err := f.client.ask(ctx, p, f.key, 8+maxEncoded, header(h, 0, 0))
 		if err != nil {
 			return nil, err
 		}
@@ -238,7 +250,7 @@ func (f *fetcher) part(ctx context.Context, h Hash, size, start uint64) ([]byte,
 	peers = append(peers[turn:], peers[:turn]...)
 	n := min(size-start, rangeSize)
 	return f.each(ctx, h, peers, func(p peer) ([]byte, error) {
-		reply, err := f.client.call(ctx, p, f.key, maxEncoded, header(h, start, n))
+		reply, err := f.client.ask(ctx, p, f.key, maxEncoded, header(h, start, n))
 		if err != nil {
 			return nil, err
 		}
@@ -272,7 +284,7 @@ func (c *Client) Open(ctx context.Context, ref string, o *OpenOptions) (*Index, 
 	if err != nil {
 		return nil, err
 	}
-	f := &fetcher{client: c, key: keys.Peering, order: slices.Clone(c.peers)}
+	f := &fetcher{client: c, key: keys.Peering, order: slices.Clone(c.peers), amount: firstAmount}
 	data, err := f.object(ctx, id)
 	if err != nil {
 		return nil, err
@@ -322,6 +334,7 @@ func parseRef(ref string, keys IndexKeys) (Hash, IndexKeys, bool, error) {
 func (c *Client) newest(ctx context.Context, f *fetcher, v *Version) (*Version, error) {
 	alias := f.key.alias(v.IndexID())
 	topic := headTopic(alias)
+	question := header(topic, requestCall, uint64(len(headRequest)))
 	var mu sync.Mutex
 	// A dishonest peer can announce a real version with a wrong sequence number, so both are the key.
 	type head struct {
@@ -333,7 +346,7 @@ func (c *Client) newest(ctx context.Context, f *fetcher, v *Version) (*Version, 
 	g.SetLimit(8)
 	for _, p := range c.peers {
 		g.Go(func() error {
-			reply, err := c.call(ctx, p, f.key, 16384, header(topic, requestCall, uint64(len(headRequest))), headRequest)
+			reply, err := c.ask(ctx, p, f.key, 16384, concat(question, headRequest))
 			if err != nil || len(reply) == 0 {
 				return nil // other peers may know more
 			}

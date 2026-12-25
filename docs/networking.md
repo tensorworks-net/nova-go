@@ -25,6 +25,21 @@ readers on the internet, open both ports in the firewall. A server accepts 64 co
 The Nova apps also find each other through a public libp2p network. This package has no part in it. An app can still read from
 your server if it knows it as a seed.
 
+## Compression
+
+A server compresses a reply with zstd if that brings it to the client sooner. It looks at the speed of the connection, its own
+speed and how much the file shrinks, and sends files that don't shrink as they are. A client checks the hashes after unpacking,
+and a reply can never unpack to more than the client asked for. `NoCompression` in `ClientOptions` or `ServerOptions` turns it
+off, and one side is enough:
+
+```go
+client, err := nova.NewClient(ctx, nova.ClientOptions{Peers: peers, NoCompression: true})
+```
+
+The length of a compressed reply tells someone who watches the encrypted connection a little about its contents. Turn
+compression off if that matters. Files of an encrypted index don't shrink, so they are sent as they are. Stores keep files
+uncompressed.
+
 ## Trust
 
 Connections are encrypted, and peers prove an identity. By default that is a new one each time. Set `Identity` to keep one. Reads

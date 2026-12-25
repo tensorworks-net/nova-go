@@ -51,6 +51,8 @@ type ServerOptions struct {
 	LAN bool
 	// Identity is the key behind the peer ID. By default the server uses a new one.
 	Identity ed25519.PrivateKey
+	// NoCompression sends everything as it is. By default replies are compressed for clients that then get them sooner.
+	NoCompression bool
 	// Logger receives problems with single connections. By default they are not logged.
 	Logger *slog.Logger
 }
@@ -309,6 +311,7 @@ func (s *Server) serve(conn net.Conn) error {
 		return err
 	}
 	scope := s.public()
+	packer := chooser{time: packTime, saving: hopedSaving}
 	for first := true; ; first = false {
 		_ = conn.SetDeadline(time.Now().Add(idleTimeout))
 		request := make([]byte, 48)
@@ -316,7 +319,8 @@ func (s *Server) serve(conn net.Conn) error {
 			return err
 		}
 		_ = conn.SetDeadline(time.Now().Add(2 * ioTimeout))
-		key, start, length := Hash(request[:32]), bigEndian(request[32:]), bigEndian(request[40:])
+		key, start, length := Hash(request[:32]), bigEndian(request[32:]), bigEndian(request[40:])&(1<<48-1)
+		codecs, pace := request[40], request[41]
 		if start == requestPrivate {
 			if !first {
 				return fmt.Errorf("%w: late private session", ErrInvalid)
@@ -327,16 +331,21 @@ func (s *Server) serve(conn net.Conn) error {
 			continue
 		}
 		var reply []byte
+		var err error
 		switch {
-		case start == requestCall:
-			if length < 1 || length > 16384 {
+		case start == requestCall || start == requestBatch:
+			if length < 1 || length > 16384 || start == requestBatch && length%32 != 0 {
 				return fmt.Errorf("%w: bad request size", ErrInvalid)
 			}
 			body := make([]byte, length)
 			if err := c.read(body); err != nil {
 				return err
 			}
-			reply, err = s.call(scope, key, body)
+			if start == requestBatch {
+				reply = s.batch(scope, body)
+			} else {
+				reply, err = s.call(scope, key, body)
+			}
 		case start == requestTicket:
 			name := randomHash()
 			ticket := s.ticket(name[:16])
@@ -349,8 +358,12 @@ func (s *Server) serve(conn net.Conn) error {
 			s.log.Debug("request refused", "peer", conn.RemoteAddr(), "error", err)
 			reply = nil
 		}
+		codec := byte(codecNone)
+		if codecs&codecsAccepted != 0 && !s.options.NoCompression {
+			codec, reply = packer.pack(key, reply, pace)
+		}
 		c.within(len(reply), 2*ioTimeout)
-		if err := c.write(binary.BigEndian.AppendUint32(nil, uint32(len(reply))), reply); err != nil {
+		if err := c.write(binary.BigEndian.AppendUint32(nil, uint32(codec)<<24|uint32(len(reply))), reply); err != nil {
 			return err
 		}
 	}
