@@ -45,7 +45,7 @@ type ServerOptions struct {
 	// Addr is the TCP address to listen on. The default is ":0", a free port on all interfaces.
 	Addr string
 	// UDPAddr is the address for discovery. Set a fixed port to act as a seed,
-	// which others pass to ClientOptions.Seeds or to nova-cli --bootstrap. The default is ":0".
+	// which others pass to ClientOptions.Seeds or to nova --bootstrap. The default is ":0".
 	UDPAddr string
 	// LAN announces the server on the local network.
 	LAN bool

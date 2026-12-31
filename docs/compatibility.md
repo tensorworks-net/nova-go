@@ -19,7 +19,7 @@ versions of Go from 1.26 on.
 
 ```sh
 go test -race ./...
-NOVA_CLI=/path/to/nova-cli go test -run Nova .   # with the real client, also with compression off on either side
+NOVA_CLI=/path/to/nova go test -run Nova .   # with the real client, also with compression off on either side
 go test -fuzz FuzzParse -fuzztime 1m .
 ```
 

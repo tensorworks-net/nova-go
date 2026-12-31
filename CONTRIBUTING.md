@@ -1,7 +1,7 @@
 # Contributing
 
 Run `gofmt -l .`, `go vet ./...` and `go test -race ./...` before you open a pull request. Changes to the format or the network
-code also need `NOVA_CLI=/path/to/nova-cli go test -run Nova .`, and come after a change of the
+code also need `NOVA_CLI=/path/to/nova go test -run Nova .`, and come after a change of the
 [specification](https://github.com/tensorworks-net/nova/blob/main/PROTOCOL.md).
 
 ## Release

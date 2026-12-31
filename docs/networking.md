@@ -17,7 +17,7 @@ readers on the internet, open both ports in the firewall. A server accepts 64 co
 ## How others find it
 
 - **By address:** `ClientOptions.Peers` with the TCP address.
-- **As a seed:** `ClientOptions.Seeds` with the UDP address, or `nova-cli --bootstrap 192.0.2.1:47480`. A seed also introduces
+- **As a seed:** `ClientOptions.Seeds` with the UDP address, or `nova --bootstrap 192.0.2.1:47480`. A seed also introduces
   the nodes that registered with it to each other. It uses IPv4.
 - **On the local network:** with `LAN` on both sides. Nova apps on the network find it too. The system may ask for permission,
   and on Windows the firewall can block it.

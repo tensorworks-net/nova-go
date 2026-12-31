@@ -55,11 +55,11 @@ func (c *cli) input(stdin string, out any, args ...string) {
 	cmd.Stderr = &stderr
 	data, err := cmd.Output()
 	if err != nil {
-		c.t.Fatalf("nova-cli %v: %v\n%s", args, err, stderr.String())
+		c.t.Fatalf("nova %v: %v\n%s", args, err, stderr.String())
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
-			c.t.Fatalf("nova-cli %v: %v\n%s", args, err, data)
+			c.t.Fatalf("nova %v: %v\n%s", args, err, data)
 		}
 	}
 }
